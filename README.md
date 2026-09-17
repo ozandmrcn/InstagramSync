@@ -21,7 +21,7 @@ Instagram'dan indirdiğin veri ZIP'lerini tarayıp modern, tamamen bağımsız b
 Python 3.7+ yeterlidir. Harici paket gerekmez.
 
 ```bash
-cd insta/
+cd InstagramSync/
 ```
 
 ## Kullanım
@@ -31,7 +31,7 @@ cd insta/
 Instagram'dan indirdiğin ZIP dosyalarını `newdata/` dizinine koyun:
 
 ```
-insta/
+InstagramSync/
   newdata/
     instagram-kullaniciadi-YYYY-MM-DD-XXXXX.zip
 ```
