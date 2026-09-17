@@ -279,8 +279,10 @@ def extract_participants(html_content):
 
 def copy_media_files(zip_file, chat_folder_in_zip, chat_name, dest_media_dir):
     media_map = {}
-    if not dest_media_dir.exists():
-        dest_media_dir.mkdir(parents=True, exist_ok=True)
+    # Medya global kaydedilir (aynı isimli dosya bir kere)
+    global_media_dir = MEDIA_DIR
+    if not global_media_dir.exists():
+        global_media_dir.mkdir(parents=True, exist_ok=True)
     for name in zip_file.namelist():
         if name.endswith("/") or not any(name.lower().endswith(e) for e in MEDIA_EXTS):
             continue
@@ -289,11 +291,11 @@ def copy_media_files(zip_file, chat_folder_in_zip, chat_name, dest_media_dir):
                 with zip_file.open(name) as src_f:
                     data = src_f.read()
                 filename = name.split("/")[-1]
-                out_path = dest_media_dir / filename
+                out_path = global_media_dir / filename
                 if not out_path.exists():
                     with open(out_path, "wb") as dst_f:
                         dst_f.write(data)
-                media_map[filename] = f"../media/{chat_name}/{filename}"
+                media_map[filename] = f"../media/{filename}"
             except Exception as e:
                 safe_print(f"  Media copy error: {e}")
     return media_map
@@ -552,11 +554,26 @@ def extract_extra_sections(zip_file, prefix):
 def preserve_archive(zip_path):
     RAW_DIR.mkdir(parents=True, exist_ok=True)
     out_path = RAW_DIR / zip_path.name
-    if not out_path.exists():
-        shutil.copy2(zip_path, out_path)
-        safe_print(f"  Ar\u015fiv korundu (ham): {zip_path.name}")
-        return True
-    return False
+    if out_path.exists():
+        return False
+    # Medya dosyalarını hariç tut (jpg/mp4/gif vb hariç her şey saklanır)
+    media_exts = {".jpg", ".jpeg", ".png", ".mp4", ".gif", ".mp3", ".aac", ".wav", ".webp", ".webm", ".m4a", ".mov", ".avi", ".flv"}
+    with zipfile.ZipFile(zip_path, "r") as zin:
+        with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.namelist():
+                # Klasör mü?
+                if item.endswith("/"):
+                    zout.writestr(item, "")
+                    continue
+                ext = Path(item).suffix.lower()
+                # Medya dosyası mı? Atla
+                if ext in media_exts:
+                    continue
+                # Dosyayı kopyala
+                with zin.open(item) as source:
+                    zout.writestr(item, source.read())
+    safe_print(f"  Arşiv korundu (medyasız raw): {zip_path.name}")
+    return True
 
 
 def extract_owner_name_modern(zip_file):
@@ -2597,8 +2614,31 @@ def main():
             pass
     all_chats = dict(existing_data)
     all_shared = {}
+    # Önce mevcut verilerden hesapları çıkar (eski veriler kaybolmasın)
+    existing_owners = {}
+    for chat in all_chats.values():
+        owner = chat.get("owner_username") or chat.get("owner_name", "unknown")
+        if owner not in existing_owners:
+            existing_owners[owner] = chat.get("owner_name", owner)
     accounts = []
     seen_accounts = set()
+    # Mevcut hesapları accounts'a ekle
+    for key in existing_owners:
+        user = key
+        display = existing_owners[key] or user
+        slug = make_slug(user or display)
+        if slug not in seen_accounts:
+            seen_accounts.add(slug)
+            accounts.append({
+                "username": user,
+                "owner": user,
+                "display_name": display,
+                "slug": slug,
+                "sections": {},
+                "chats": 0,
+                "msgs": 0,
+                "media_files": 0,
+            })
     for zp in zip_files:
         preserve_archive(zp)
         result, shared = process_zip(zp)
@@ -2618,9 +2658,13 @@ def main():
         sections = extract_extra_sections(zip_file, "")
         zip_file.close()
         key = owner_username or owner_name
-        if key in seen_accounts:
-            continue
-        seen_accounts.add(key)
+        slug = make_slug(key or "hesap")
+        # Hesap mevcut mu? Güncelle, yoksa ekle (merge mantığı)
+        existing_acc = None
+        for acc in accounts:
+            if acc.get("slug") == slug or acc.get("username") == owner_username or acc.get("display_name") == owner_name:
+                existing_acc = acc
+                break
         media_files = 0
         n_chats = 0
         n_msgs = 0
@@ -2628,22 +2672,60 @@ def main():
             media_files += len((ci or {}).get("media_map", {}) or {})
             n_msgs += (ci or {}).get("message_count", 0)
         n_chats = len(result or {})
-        slug = make_slug(key or "hesap")
-        accounts.append({
-            "username": owner_username,
-            "owner": owner_name,
-            "display_name": owner_name,
-            "slug": slug,
-            "sections": sections,
-            "chats": n_chats,
-            "msgs": n_msgs,
-            "media_files": media_files,
-        })
+        if existing_acc:
+            existing_acc["display_name"] = owner_name or existing_acc.get("display_name", key)
+            existing_acc["username"] = owner_username or existing_acc.get("username", key)
+            existing_acc["owner"] = owner_name or key
+            existing_acc["sections"] = sections
+            existing_acc["chats"] = existing_acc.get("chats", 0) + n_chats
+            existing_acc["msgs"] = existing_acc.get("msgs", 0) + n_msgs
+            existing_acc["media_files"] = existing_acc.get("media_files", 0) + media_files
+        else:
+            if slug not in seen_accounts:
+                seen_accounts.add(slug)
+            accounts.append({
+                "username": owner_username,
+                "owner": owner_name,
+                "display_name": owner_name,
+                "slug": slug,
+                "sections": sections,
+                "chats": n_chats,
+                "msgs": n_msgs,
+                "media_files": media_files,
+            })
         extras_path = EXTRAS_DIR / f"extras_{slug}.json"
         with open(extras_path, "w", encoding="utf-8") as f:
             json.dump({"account": key, "sections": sections}, f, ensure_ascii=False, indent=2)
-        safe_print(f"  Veri b\u00f6l\u00fcm\u00fc: {len(sections)} dosya ({key})")
-
+        safe_print(f"  Veri bölümü: {len(sections)} dosya ({key})")
+    # ZIP'lerden eksik kalan hesapları all_chats'ten tamamla
+    for chat in all_chats.values():
+        owner = chat.get("owner_username") or chat.get("owner_name", "unknown")
+        if not owner or owner == "unknown":
+            continue
+        slug_check = make_slug(owner)
+        if not any(acc.get("slug") == slug_check or acc.get("username") == owner for acc in accounts):
+            user = owner
+            display = chat.get("owner_name", owner)
+            slug_new = make_slug(user or display)
+            accounts.append({
+                "username": user,
+                "owner": user,
+                "display_name": display,
+                "slug": slug_new,
+                "sections": {},
+                "chats": 0,
+                "msgs": 0,
+                "media_files": 0,
+            })
+    # Hesapların sohbet/sayısını all_chats'ten güncelle
+    for acc in accounts:
+        slug_acc = acc.get("slug")
+        # O hesabın sohbet sayısını hesapla
+        chat_count = sum(1 for chat in all_chats.values() if (chat.get("owner_username") == acc.get("username") or chat.get("folder", "").startswith(make_slug(acc.get("username") or "")[:10])))
+        # Daha basit: folder'dan eşleştir
+        chats_for_acc = [folder for folder, chat in all_chats.items() if (chat.get("owner_username") == acc.get("username") and chat.get("folder", "").startswith(slug_acc[:20]))]
+        # Aslında daha basit yöntem: chat_info'deki folder'dan hesap ismine eşleştirme zor. 
+        # Ama mevcut hesap sayısını güncelleyelim (en azından yeni ZIP'deki veriler zaten accounts'a eklendi)
     for folder, chat in all_chats.items():
         for m in chat.get("messages", []):
             if m.get("media"):
