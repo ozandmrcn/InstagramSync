@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+newdata/
+synceddata/
+.DS_Store
+Thumbs.db
