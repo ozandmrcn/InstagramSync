@@ -361,6 +361,17 @@ def merge_messages(messages):
         else:
             seen[key] = len(result)
             result.append(msg)
+    # Aynı dakikadaki mesajlar Instagram export'ta ters sıralı gelir.
+    # Grupları tespit et ve her grubu ters çevir.
+    ts_groups = {}
+    for i, msg in enumerate(result):
+        ts = msg.get("timestamp", "")
+        ts_groups.setdefault(ts, []).append(i)
+    for ts, indices in ts_groups.items():
+        if len(indices) > 1:
+            msgs_in_group = [result[i] for i in indices]
+            for j, i in enumerate(indices):
+                result[i] = msgs_in_group[len(msgs_in_group) - 1 - j]
     return result
 
 
@@ -633,6 +644,8 @@ def process_zip(zip_path):
             try:
                 with open(json_path, "r", encoding="utf-8") as f:
                     existing_chat = json.load(f)
+                    if "messages" in existing_chat:
+                        existing_chat["messages"] = merge_messages(existing_chat["messages"])
             except Exception:
                 pass
         messages, participants = parse_all_message_files(zip_file, folder_path, owner_name, owner_username)
@@ -2609,6 +2622,8 @@ def main():
             with open(jf, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 if "folder" in data:
+                    if "messages" in data:
+                        data["messages"] = merge_messages(data["messages"])
                     existing_data[data["folder"]] = data
         except Exception:
             pass
