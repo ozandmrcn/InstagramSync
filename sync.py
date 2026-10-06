@@ -11,7 +11,7 @@ import re
 import html as html_mod
 import time
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -36,8 +36,17 @@ MONTHS_EN = {"Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
              "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12}
 ALL_MONTHS = {**MONTHS_TR, **MONTHS_EN}
 
-MEDIA_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".mp4", ".mp3", ".webm"}
+MEDIA_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".mp4", ".mp3", ".webm", ".ogg", ".webp"}
 PAGE_SIZE = 3000
+
+# HTML export'unda sistem mesaji olarak isaretlenen ifadeler (JSON import'ta da ayni kullanilir)
+SYSTEM_KEYWORDS = [
+    "started a video chat", "started an audio call", "missed a video chat",
+    "missed an audio call", "added", "removed", "liked a message",
+    "started a group video chat", "started a group audio call",
+    "ba\u015flad\u0131", "ka\u00e7\u0131rd\u0131n\u0131z", "ekledi", "kald\u0131rd\u0131", "be\u011fendi",
+    "ba\u015flatt\u0131", "mesaj\u0131 be\u011fendi",
+]
 
 
 def safe_print(msg):
@@ -85,6 +94,84 @@ def parse_timestamp(ts_str):
         return dt.strftime("%Y-%m-%d %H:%M")
     except (ValueError, OverflowError):
         return ts_str
+
+
+def ts_ms_to_stored(ts_ms):
+    """JSON export timestamp_ms -> mevcut HTML export'una benzer bicim.
+
+    HTML export zamani sabit UTC-8 ve `parse_timestamp` am/pm token'ini
+    atladigi icin saat 12 saat formatinda saklaniyor. JSON import'u da ayni
+    donusumden gecirir ki iki format ayni anahtarla eslesip dedup edilebilsin.
+    """
+    try:
+        dt = datetime.fromtimestamp(ts_ms / 1000, timezone.utc) - timedelta(hours=8)
+    except (OSError, OverflowError, ValueError, TypeError):
+        return ""
+    hour12 = dt.hour % 12 or 12
+    return f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d} {hour12:02d}:{dt.minute:02d}"
+
+
+def _fix_json_str(s):
+    """Instagram JSON export'i UTF-8 metni latin-1 gibi kodlayabiliyor (mojibake).
+
+    'Toparl\\u00c4\\u00b1' gibi degiskenleri 'Toparli' haline getirir;
+    duzgun kodlanmis metin aynen kalir.
+    """
+    if not isinstance(s, str) or not s:
+        return s
+    for enc in ("latin-1", "cp1252"):
+        try:
+            raw = s.encode(enc)
+        except UnicodeEncodeError:
+            continue
+        try:
+            out = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if out != s:
+            return out
+    return s
+
+
+def fix_json_mojibake(obj):
+    """JSON nesnesindeki tum stringleri mojibake'den temizler."""
+    if isinstance(obj, str):
+        return _fix_json_str(obj)
+    if isinstance(obj, list):
+        return [fix_json_mojibake(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: fix_json_mojibake(v) for k, v in obj.items()}
+    return obj
+
+
+def _epoch_display(ts):
+    """Epoch saniye -> export tarzi tarih ('Oct 02, 2026 10:21 am'), UTC-8 tabanli."""
+    if not isinstance(ts, (int, float)) or isinstance(ts, bool) or ts <= 0:
+        return ""
+    try:
+        dt = datetime.fromtimestamp(ts, timezone.utc) - timedelta(hours=8)
+    except (OSError, OverflowError, ValueError):
+        return ""
+    return format_date_display(dt.strftime("%Y-%m-%d %H:%M"))
+
+
+def sniff_media_ext(data):
+    """Uzantisi olmayan medya dosyasinin bytes'indan uzanti tahmin eder."""
+    if data[:3] == b"\xff\xd8\xff":
+        return ".jpg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return ".gif"
+    if data[:4] == b"OggS":
+        return ".ogg"
+    if len(data) > 12 and data[4:8] == b"ftyp":
+        return ".mp4"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    if data[:3] == b"ID3":
+        return ".mp3"
+    return ""
 
 
 def format_date_display(date_str):
@@ -234,16 +321,9 @@ def extract_messages_from_html(html_content, owner_name="Sen", owner_username=No
                 reactions.append(li_match.group(1).strip())
         is_owner = sender == "." or sender == owner_name or (owner_username and sender.lower() == owner_username.lower())
         is_system = False
-        system_keywords = [
-            "started a video chat", "started an audio call", "missed a video chat",
-            "missed an audio call", "added", "removed", "liked a message",
-            "started a group video chat", "started a group audio call",
-            "başladı", "kaçırdınız", "ekledi", "kaldırdı", "beğendi",
-            "başlattı", "mesajı beğendi",
-        ]
         if not content and not media and not link:
             is_system = True
-        elif content and any(kw in content for kw in system_keywords):
+        elif content and any(kw in content for kw in SYSTEM_KEYWORDS):
             is_system = True
         msg_id = hashlib.md5(
             f"{timestamp}:{sender}:{content[:80]}".encode()
@@ -283,21 +363,34 @@ def copy_media_files(zip_file, chat_folder_in_zip, chat_name, dest_media_dir):
     global_media_dir = MEDIA_DIR
     if not global_media_dir.exists():
         global_media_dir.mkdir(parents=True, exist_ok=True)
+    prefix = chat_folder_in_zip.rstrip("/") + "/"
     for name in zip_file.namelist():
-        if name.endswith("/") or not any(name.lower().endswith(e) for e in MEDIA_EXTS):
+        if name.endswith("/") or not name.startswith(prefix):
             continue
-        if chat_folder_in_zip in name and ("/photos/" in name or "/videos/" in name or "/audio/" in name):
-            try:
-                with zip_file.open(name) as src_f:
-                    data = src_f.read()
-                filename = name.split("/")[-1]
-                out_path = global_media_dir / filename
-                if not out_path.exists():
-                    with open(out_path, "wb") as dst_f:
-                        dst_f.write(data)
-                media_map[filename] = f"../media/{filename}"
-            except Exception as e:
-                safe_print(f"  Media copy error: {e}")
+        if not ("/photos/" in name or "/videos/" in name or "/audio/" in name):
+            continue
+        ext = Path(name).suffix.lower()
+        # Uzantili dosyalar MEDYA listesinde olmali; uzantisiz dosyalar (JSON
+        # export'u) magic bytes ile taninip uzanti eklenerek kaydedilir.
+        if ext and ext not in MEDIA_EXTS:
+            continue
+        try:
+            with zip_file.open(name) as src_f:
+                data = src_f.read()
+            filename = name.split("/")[-1]
+            out_name = filename
+            if not ext:
+                sniffed = sniff_media_ext(data)
+                if sniffed:
+                    out_name = filename + sniffed
+            out_path = global_media_dir / out_name
+            if not out_path.exists():
+                with open(out_path, "wb") as dst_f:
+                    dst_f.write(data)
+            # Anahtar: orijinal dosya adi (HTML img/JSON uri ayni sekilde referans verir)
+            media_map[filename] = f"../media/{out_name}"
+        except Exception as e:
+            safe_print(f"  Media copy error: {e}")
     return media_map
 
 
@@ -346,14 +439,109 @@ def parse_all_message_files(zip_file, chat_folder_in_zip, owner_name, owner_user
     return all_messages, list(participants)
 
 
-def merge_messages(messages):
+def parse_json_messages(zip_file, chat_folder_in_zip, owner_name, owner_username=None):
+    """JSON format export'tan (message_*.json) mesajlari okur.
+
+    Mesajlar timestamp_ms tam hassasiyetiyle artan sirada siralanir; ayni
+    dakika icerigi de boylece kronolojik olur (reverse gerekmez).
+    """
+    all_messages = []
+    participants = set()
+    msg_files = []
+    base = chat_folder_in_zip.rstrip("/") + "/"
+    for name in zip_file.namelist():
+        if not name.startswith(base) or not name.endswith(".json"):
+            continue
+        rest = name[len(base):]
+        if "/" in rest:
+            continue
+        if rest.startswith("message_"):
+            msg_files.append(name)
+    entries = []
+    for mf in msg_files:
+        try:
+            with zip_file.open(mf) as f:
+                data = fix_json_mojibake(json.loads(f.read()))
+        except Exception as e:
+            safe_print(f"  Parse error {mf}: {e}")
+            continue
+        for p in (data.get("participants") or []):
+            if isinstance(p, dict) and p.get("name"):
+                participants.add(p["name"])
+        for m in (data.get("messages") or []):
+            if isinstance(m, dict):
+                entries.append((m.get("timestamp_ms") or 0, m))
+    entries.sort(key=lambda e: e[0])
+    for ts_ms, m in entries:
+        sender = m.get("sender_name", "") or ""
+        content = m.get("content", "") or ""
+        link = None
+        share = m.get("share")
+        if isinstance(share, dict) and share.get("link"):
+            link = share.get("link")
+        media = None
+        media_type = None
+        vids = m.get("videos") or []
+        photos = m.get("photos") or []
+        auds = m.get("audio_files") or []
+        if vids and isinstance(vids[0], dict) and vids[0].get("uri"):
+            media, media_type = vids[0]["uri"], "video"
+        elif photos and isinstance(photos[0], dict) and photos[0].get("uri"):
+            media, media_type = photos[0]["uri"], "photo"
+        elif auds and isinstance(auds[0], dict) and auds[0].get("uri"):
+            media, media_type = auds[0]["uri"], "audio"
+        reactions = []
+        for r in (m.get("reactions") or []):
+            if isinstance(r, dict):
+                reactions.append((r.get("reaction") or "") + (r.get("actor") or ""))
+        timestamp = ts_ms_to_stored(ts_ms)
+        is_owner = sender == owner_name or sender == "." or (
+            owner_username and sender.lower() == owner_username.lower())
+        is_system = False
+        if not content and not media and not link:
+            is_system = True
+        elif content and any(kw in content for kw in SYSTEM_KEYWORDS):
+            is_system = True
+        msg_id = hashlib.md5(
+            f"{timestamp}:{sender}:{content[:80]}".encode()
+        ).hexdigest()[:16]
+        all_messages.append({
+            "sender": sender,
+            "sender_display": owner_name if is_owner else sender,
+            "content": content,
+            "timestamp": timestamp,
+            "_ts": ts_ms,
+            "media": media,
+            "media_type": media_type,
+            "link": link,
+            "reactions": reactions,
+            "is_owner": is_owner,
+            "is_system": is_system,
+            "is_empty": not content and not media and not link and not is_system,
+            "id": msg_id,
+        })
+    return all_messages, list(participants)
+
+
+def _msg_key(msg):
+    """Dedup anahtari: beyaz bosluk farkliligi (HTML \\n vs JSON \\n) yok sayilir."""
+    content = re.sub(r"\s+", " ", msg.get("content", "") or "")[:80].strip()
+    return (msg.get("timestamp", ""), msg.get("sender", ""), content)
+
+
+def merge_messages(messages, fix_order=False):
+    """Mesajlari dedup eder.
+
+    fix_order=True sadece HAM export'tan yeni parse edilen mesajlara uygulanir:
+    Instagram HTML export'u ayni dakikadaki mesajlari ters sirada verir, bu
+    yuzden her zaman-reverse-grubu uygulanir. Kayitli (synced) veri uzerinde
+    fix_order=False kullanilir; aksi halde ikinci calismada gruplar tekrar
+    tersine doner ve siralama bozulur (idempotent degil).
+    """
     seen = {}
     result = []
     for msg in messages:
-        ts = msg.get("timestamp", "")
-        sender = msg.get("sender", "")
-        content = msg.get("content", "")[:80].strip()
-        key = (ts, sender, content)
+        key = _msg_key(msg)
         if key in seen:
             old_idx = seen[key]
             if msg.get("media") and not result[old_idx].get("media"):
@@ -361,18 +549,47 @@ def merge_messages(messages):
         else:
             seen[key] = len(result)
             result.append(msg)
-    # Aynı dakikadaki mesajlar Instagram export'ta ters sıralı gelir.
-    # Grupları tespit et ve her grubu ters çevir.
-    ts_groups = {}
-    for i, msg in enumerate(result):
-        ts = msg.get("timestamp", "")
-        ts_groups.setdefault(ts, []).append(i)
-    for ts, indices in ts_groups.items():
-        if len(indices) > 1:
-            msgs_in_group = [result[i] for i in indices]
-            for j, i in enumerate(indices):
-                result[i] = msgs_in_group[len(msgs_in_group) - 1 - j]
+    if fix_order:
+        # Aynı dakikadaki mesajlar Instagram export'ta ters sıralı gelir.
+        # Grupları tespit et ve her grubu ters çevir.
+        ts_groups = {}
+        for i, msg in enumerate(result):
+            ts = msg.get("timestamp", "")
+            ts_groups.setdefault(ts, []).append(i)
+        for ts, indices in ts_groups.items():
+            if len(indices) > 1:
+                msgs_in_group = [result[i] for i in indices]
+                for j, i in enumerate(indices):
+                    result[i] = msgs_in_group[len(msgs_in_group) - 1 - j]
     return result
+
+
+def resort_chronological(messages, epoch_by_key):
+    """Mesajlari GERCEK zamana gore yeniden dizer.
+
+    JSON export'tan gelen mesajlarin timestamp_ms gercek epoch'u bilinir
+    (epoch_by_key / mesajin icindeki _ts). Esmeyen mesajlar (HTML'e ozel
+    sistem mesajlari vb.) komsularinin epoch'u ile doldurulur; sort stable
+    oldugu icin epoch'u belirsiz mesajlar goreli siralarini korur.
+    Boylece dedup sirasinda sona eklenen yeni mesajlar kronolojik yerine oturur.
+    """
+    if not epoch_by_key and not any(m.get("_ts") for m in messages):
+        return messages
+    filled = []
+    last = None
+    for m in messages:
+        e = m.get("_ts") or epoch_by_key.get(_msg_key(m))
+        if e is None:
+            e = last
+        else:
+            last = e
+        filled.append(e)
+    if all(e is None for e in filled):
+        return messages
+    first_known = next((e for e in filled if e is not None), None)
+    filled = [e if e is not None else first_known for e in filled]
+    paired = sorted(zip(filled, messages), key=lambda p: p[0])
+    return [m for _, m in paired]
 
 
 def split_into_pages(messages):
@@ -529,30 +746,184 @@ EXCLUDE_EXTRAS = {
     "secret_conversations", "no-data",
 }
 
+# JSON export kayitlarinda liste cozdugunde "kayit" oldugunu gosteren anahtarlar
+_JSON_RECORD_HINTS = ("string_map_data", "string_list_data", "media_map_data",
+                      "media_list_data", "label_values", "title")
+_JSON_RECORD_KEYS = ("string_map_data", "string_list_data", "media_map_data",
+                     "media_list_data", "label_values")
+_JSON_NOISE_KEYS = {"media", "fbid", "title", "timestamp", "string_list_data",
+                    "string_map_data", "label_values", "media_map_data", "media_list_data"}
+
+
+def _json_record_panels(rec):
+    """Tek bir JSON export kaydini (dict) HTML export'taki panel yapisiyla ayni bicime cevirir."""
+    if not isinstance(rec, dict):
+        return []
+    title = str(rec.get("title") or "").strip()
+    rows = []
+    links = []
+    # string_list_data: followers, following, recent_searches ...
+    for item in rec.get("string_list_data") or []:
+        if not isinstance(item, dict):
+            continue
+        val = str(item.get("value") or item.get("href") or "")
+        cells = [val] if val else []
+        d = _epoch_display(item.get("timestamp"))
+        if d:
+            cells.append(d)
+        if cells:
+            rows.append(cells)
+        href = str(item.get("href") or "")
+        if href.startswith("http"):
+            links.append(href)
+        if not title and val:
+            title = val
+    # string_map_data: profil bilgileri, login kayitlari ...
+    smd = rec.get("string_map_data")
+    if isinstance(smd, dict):
+        for k, v in smd.items():
+            if isinstance(v, dict):
+                cells = [str(k)]
+                val = str(v.get("value") or "")
+                if val:
+                    cells.append(val)
+                d = _epoch_display(v.get("timestamp"))
+                if d:
+                    cells.append(d)
+                if len(cells) > 1:
+                    rows.append(cells)
+                href = str(v.get("href") or "")
+                if href.startswith("http"):
+                    links.append(href)
+            else:
+                rows.append([str(k), str(v)])
+    # label_values: gonderi/kayit etiketleri (saved, liked, story ...)
+    for item in rec.get("label_values") or []:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label") or "")
+        val = str(item.get("value") or "")
+        cells = []
+        if label:
+            cells.append(label)
+        if val:
+            cells.append(val)
+        d = _epoch_display(item.get("timestamp_value") or item.get("timestamp"))
+        if d:
+            cells.append(d)
+        if cells:
+            rows.append(cells)
+        href = str(item.get("href") or "")
+        if href.startswith("http"):
+            links.append(href)
+    # media_map_data: profil fotografi vb.
+    mmd = rec.get("media_map_data")
+    if isinstance(mmd, dict):
+        for k, v in mmd.items():
+            if isinstance(v, dict) and v.get("uri"):
+                cells = [str(k), str(v["uri"])]
+                d = _epoch_display(v.get("creation_timestamp"))
+                if d:
+                    cells.append(d)
+                rows.append(cells)
+    # media_list_data: ornek/gif uri'leri
+    for item in rec.get("media_list_data") or []:
+        uri = item.get("uri") if isinstance(item, dict) else item
+        if uri:
+            uri = str(uri)
+            rows.append(["Media", uri])
+            if uri.startswith("http"):
+                links.append(uri)
+    # Kayit seviyesi zaman damgasi (saved_posts, story_views ...)
+    d = _epoch_display(rec.get("timestamp"))
+    if d:
+        rows.append(["Date", d])
+    # Kayit seviyesi diger skaler alanlar
+    for k, v in rec.items():
+        if k in _JSON_NOISE_KEYS:
+            continue
+        if isinstance(v, bool):
+            continue
+        if isinstance(v, (str, int, float)):
+            sv = str(v).strip()
+            if sv:
+                rows.append([str(k), sv])
+    if not (title or rows):
+        return []
+    return [{"title": title, "rows": rows, "links": links}]
+
+
+def _json_data_to_panels(data):
+    """JSON export dosyasini (her yapiya) panel listesine cevirir."""
+    if isinstance(data, list):
+        records = data
+    elif isinstance(data, dict):
+        if any(k in data for k in _JSON_RECORD_KEYS):
+            # tek kayit: {label_values: [...], timestamp: ...}
+            records = [data]
+        else:
+            # tek anahtarli kapsayici: {"relationships_following": [kayit, ...]}
+            hinted = []
+            plain = []
+            for v in data.values():
+                if isinstance(v, list) and v and all(isinstance(x, dict) for x in v):
+                    if any(h in v[0] for h in _JSON_RECORD_HINTS):
+                        hinted.append(v)
+                    else:
+                        plain.append(v)
+            if hinted:
+                records = [r for group in hinted for r in group]
+            elif plain:
+                records = [r for group in plain for r in group]
+            else:
+                records = [data]
+    else:
+        records = []
+    panels = []
+    for rec in records:
+        panels.extend(_json_record_panels(rec))
+    return panels
+
 
 def extract_extra_sections(zip_file, prefix):
-    """Arşivdeki tüm (mesaj dışı) HTML veri dosyalarını paneller halinde toplar."""
+    """Arşivdeki tüm (mesaj dışı) HTML/JSON veri dosyalarını paneller halinde toplar."""
     sections = {}
     for name in zip_file.namelist():
-        if not name.endswith(".html"):
+        if name.endswith("/"):
             continue
-        if any(x in name for x in EXCLUDE_EXTRAS):
+        is_html = name.endswith(".html")
+        is_json = name.endswith(".json")
+        if not (is_html or is_json):
             continue
+        if is_html and any(x in name for x in EXCLUDE_EXTRAS):
+            continue
+        # Mesaj dosyalari ve medya klasorleri bolum olmaz
         if "/messages/" in name or name.startswith("messages/"):
+            continue
+        if "/media/" in name or name.startswith("media/"):
             continue
         if prefix and not name.startswith(prefix + "/"):
             continue
         try:
             with zip_file.open(name) as f:
-                content = f.read().decode("utf-8", errors="replace")
+                raw = f.read()
         except Exception:
             continue
-        panels = extract_panels_from_html(content)
+        if is_html:
+            panels = extract_panels_from_html(raw.decode("utf-8", errors="replace"))
+        else:
+            try:
+                panels = _json_data_to_panels(fix_json_mojibake(json.loads(raw)))
+            except Exception:
+                continue
         if not panels:
             continue
         rel = name[len(prefix) + 1:] if prefix else name
+        # Uzanti anahtardan cikarilir: followers_1.html ve followers_1.json
+        # ayni bolumu temsil eder, yeni export eski veriyi ezer.
+        rel = rel.rsplit(".", 1)[0]
         basename = name.split("/")[-1]
-        title = basename.replace(".html", "").replace("_", " ").title()
+        title = basename.rsplit(".", 1)[0].replace("_", " ").title()
         sections[rel] = {
             "basename": basename,
             "label": title,
@@ -562,13 +933,31 @@ def extract_extra_sections(zip_file, prefix):
     return sections
 
 
+def load_extras_sections(extras_path):
+    """Disk'teki eski extras dosyasindan bolumleri okur (uzantilar arindirilmis)."""
+    try:
+        with open(extras_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        secs = data.get("sections") or {}
+        out = {}
+        for k, v in secs.items():
+            k = str(k)
+            for ext in (".html", ".json"):
+                if k.endswith(ext):
+                    k = k[: -len(ext)]
+            out[k] = v
+        return out
+    except Exception:
+        return {}
+
+
 def preserve_archive(zip_path):
     RAW_DIR.mkdir(parents=True, exist_ok=True)
     out_path = RAW_DIR / zip_path.name
     if out_path.exists():
         return False
     # Medya dosyalarını hariç tut (jpg/mp4/gif vb hariç her şey saklanır)
-    media_exts = {".jpg", ".jpeg", ".png", ".mp4", ".gif", ".mp3", ".aac", ".wav", ".webp", ".webm", ".m4a", ".mov", ".avi", ".flv"}
+    media_exts = {".jpg", ".jpeg", ".png", ".mp4", ".gif", ".mp3", ".aac", ".wav", ".webp", ".webm", ".m4a", ".mov", ".avi", ".flv", ".ogg"}
     with zipfile.ZipFile(zip_path, "r") as zin:
         with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zout:
             for item in zin.namelist():
@@ -606,6 +995,26 @@ def extract_owner_name_modern(zip_file):
     return None
 
 
+def extract_owner_name_json(zip_file):
+    """JSON format export'ta hesap sahibinin adini personal_information JSON'dan okur."""
+    for rel in ["personal_information/personal_information/personal_information.json",
+                "personal_information/personal_information/instagram_profile_information.json"]:
+        try:
+            with zip_file.open(rel) as f:
+                data = fix_json_mojibake(json.loads(f.read()))
+        except Exception:
+            continue
+        for user in (data.get("profile_user") or []):
+            if not isinstance(user, dict):
+                continue
+            smd = user.get("string_map_data") or {}
+            for key in ("Name", "\u0130sim", "Ad", "Username"):
+                cand = ((smd.get(key) or {}).get("value") or "").strip()
+                if cand and len(cand) > 1:
+                    return cand
+    return None
+
+
 def process_zip(zip_path):
     safe_print(f"Processing: {zip_path.name}")
     try:
@@ -617,6 +1026,8 @@ def process_zip(zip_path):
     owner_name = extract_personal_info(zip_file)
     if not owner_name or len(owner_name.strip()) <= 1 or owner_name == ".":
         owner_name = extract_owner_name_modern(zip_file)
+    if not owner_name:
+        owner_name = extract_owner_name_json(zip_file)
     if not owner_name:
         owner_name = owner_username or "Sen"
     safe_print(f"  Owner: {owner_name} (username: {owner_username})")
@@ -645,16 +1056,47 @@ def process_zip(zip_path):
                 with open(json_path, "r", encoding="utf-8") as f:
                     existing_chat = json.load(f)
                     if "messages" in existing_chat:
+                        # Kayitli veri sadece dedup edilir; sirasi bozulmaz (fix_order=False)
                         existing_chat["messages"] = merge_messages(existing_chat["messages"])
+                        # Eski export'ta sahip mesajlari "." gonderebiliyordu;
+                        # JSON import'u sender adiyla eslessin diye sahip adina normalize et
+                        for em in existing_chat["messages"]:
+                            if em.get("is_owner") or em.get("sender") == ".":
+                                em["sender"] = owner_name
+                                em["sender_display"] = owner_name
             except Exception:
                 pass
         messages, participants = parse_all_message_files(zip_file, folder_path, owner_name, owner_username)
+        json_messages, json_participants = parse_json_messages(zip_file, folder_path, owner_name, owner_username)
+        if not participants:
+            participants = json_participants
         media_map = copy_media_files(zip_file, folder_path, chat_name, chat_media_dir)
-        all_messages = messages
+        # Ham HTML export ters siralidir -> sadece burada duzelt (fix_order=True).
+        # JSON mesajlari timestamp_ms ile artan sırada parse edildiginden gerek yok.
+        fresh = merge_messages(messages, fix_order=True) if messages else []
+        if json_messages:
+            fresh = merge_messages(fresh + json_messages) if fresh else merge_messages(json_messages)
+        for fm in fresh:
+            if fm.get("sender") == ".":
+                fm["sender"] = owner_name
+                fm["sender_display"] = owner_name
+                fm["is_owner"] = True
+        # JSON timestamp_ms = mesajin GERCEK zamani; dedup eslemesi icin sakla.
+        # Ayni dakikada tekrar eden anahtarlar icin ilk epoch secilir (dict
+        # comprehension "son" degeri tutuyordu ve ayni-dakika sirasini bozuyordu).
+        epoch_by_key = {}
+        for m in json_messages:
+            if m.get("_ts"):
+                epoch_by_key.setdefault(_msg_key(m), m["_ts"])
+        all_messages = fresh
         if existing_chat and "messages" in existing_chat:
-            existing_msgs = existing_chat["messages"]
-            all_messages = existing_msgs + messages
-            all_messages = merge_messages(all_messages)
+            all_messages = merge_messages(existing_chat["messages"] + fresh)
+        if epoch_by_key:
+            # Dedup sirasinda sona eklenen yeni mesajlar (Reacted vb.)
+            # gercek zamana gore kronolojik yerine oturtulur.
+            all_messages = resort_chronological(all_messages, epoch_by_key)
+        for m in all_messages:
+            m.pop("_ts", None)
         for m in all_messages:
             sender = m.get("sender", "")
             m["is_owner"] = sender == "." or sender == owner_name or (owner_username and sender.lower() == owner_username.lower())
@@ -2152,7 +2594,7 @@ TYPED_TILES = [
     ("following", "Takip Edilenler", "Takip edilen profiller", "#66BB6A", ["following.html"]),
     ("saved", "Kaydedilen G\u00f6nderiler", "Kaydetti\u011fin g\u00f6nderiler ve reels", "#FFB300", ["saved_posts.html"]),
     ("liked_posts", "Be\u011fenilen G\u00f6nderiler", "Be\u011fendi\u011fin g\u00f6nderiler", "#FF3B57", ["liked_posts.html"]),
-    ("profile_searches", "Profil Aramalar\u0131", "Yak\u0131nlarda arad\u0131\u011f\u0131n profiller", "#29B6F6", ["profile_searches.html"]),
+    ("profile_searches", "Profil Aramalar\u0131", "Yak\u0131nlarda arad\u0131\u011f\u0131n profiller", "#29B6F6", ["profile_searches.html", "recent_searches"]),
     ("login_activity", "Giri\u015f Ge\u00e7mi\u015fi", "Giri\u015f yapt\u0131\u011f\u0131n cihaz ve IP kay\u0131tlar\u0131", "#EC407A", ["login_activity.html"]),
     ("devices", "Cihazlar", "Giri\u015f yap\u0131lan cihazlar", "#AB47BC", ["devices.html"]),
     ("signup_details", "Kay\u0131t Bilgileri", "Hesap olu\u015fturma detaylar\u0131", "#26A69A", ["signup_details.html"]),
@@ -2168,9 +2610,21 @@ TYPED_TILES = [
 
 
 def _section_matches(sec, matchers):
+    # Uzantilardan arindirilmis, kelime sinirli karsilastirma:
+    # followers_1.json == followers_1.html, link_history -> your_link_history_settings
+    # ama 'threads_viewed' icinden 'ads_viewed' GECMEZ (tirnaklik yanlis eslesme).
     base = sec.get("basename", "")
-    rel = sec.get("basename", "")
-    return any(base == mm or base.startswith(mm) or mm in base for mm in matchers)
+    stem = base.rsplit(".", 1)[0] if "." in base else base
+    stem = stem.lower()
+    for mm in matchers:
+        mstem = (mm.rsplit(".", 1)[0] if "." in mm else mm).lower()
+        if not mstem:
+            continue
+        if stem == mstem:
+            return True
+        if re.search(r"(?:^|[^a-z0-9])" + re.escape(mstem) + r"(?:[^a-z0-9]|$)", stem):
+            return True
+    return False
 
 
 def generate_typed_pages(accounts):
@@ -2181,6 +2635,11 @@ def generate_typed_pages(accounts):
         for acc in accounts:
             section = None
             for rel, sec in acc.get("sections", {}).items():
+                # Threads verisi sadece "threads_viewed" kutusunda gorunsun;
+                # diger kutular Instagram verisini gostermeli.
+                groups = sec.get("groups") or ["", ""]
+                if len(groups) > 1 and str(groups[1]).lower() == "threads" and slug != "threads_viewed":
+                    continue
                 if _section_matches(sec, matchers):
                     section = sec
                     break
@@ -2649,7 +3108,7 @@ def main():
                 "owner": user,
                 "display_name": display,
                 "slug": slug,
-                "sections": {},
+                "sections": load_extras_sections(EXTRAS_DIR / f"extras_{slug}.json"),
                 "chats": 0,
                 "msgs": 0,
                 "media_files": 0,
@@ -2669,11 +3128,18 @@ def main():
         if not owner_name or len(owner_name.strip()) <= 1 or owner_name == ".":
             owner_name = extract_owner_name_modern(zip_file)
         if not owner_name:
+            owner_name = extract_owner_name_json(zip_file)
+        if not owner_name:
             owner_name = owner_username or "Sen"
         sections = extract_extra_sections(zip_file, "")
         zip_file.close()
         key = owner_username or owner_name
         slug = make_slug(key or "hesap")
+        # Eski export'tan kalan bolumler kaybolmasin: disk'tekilerle birlestir.
+        # (Yeni ZIP'in bolum anahtarlari uzantisiz; ayni bolumde yeni veri eskiyi ezer.)
+        merged_sections = load_extras_sections(EXTRAS_DIR / f"extras_{slug}.json")
+        merged_sections.update(sections)
+        sections = merged_sections
         # Hesap mevcut mu? Güncelle, yoksa ekle (merge mantığı)
         existing_acc = None
         for acc in accounts:
@@ -2727,7 +3193,7 @@ def main():
                 "owner": user,
                 "display_name": display,
                 "slug": slug_new,
-                "sections": {},
+                "sections": load_extras_sections(EXTRAS_DIR / f"extras_{slug_new}.json"),
                 "chats": 0,
                 "msgs": 0,
                 "media_files": 0,
