@@ -1,5 +1,9 @@
 # InstagramSync
 
+[![Python 3.7+](https://img.shields.io/badge/python-3.7%2B-blue.svg)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
+[![Stdlib only](https://img.shields.io/badge/dependencies-none-lightgrey.svg)](#requirements)
+
 InstagramSync is a Python tool that turns Instagram data export ZIP files into a private, offline-browsable archive. It parses exported messages and account data, merges them into a persistent local archive, and generates a static HTML interface for browsing chats, media, and account insights without any external services.
 
 ## Highlights
